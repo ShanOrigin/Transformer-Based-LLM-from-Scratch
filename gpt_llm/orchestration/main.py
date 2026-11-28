@@ -1,76 +1,64 @@
+from typing import List
+import torch
 
-from gpt_llm.config import IS_DEBUG
-from gpt_llm.embeddings.positional_embedding import PositionalEmbedding
+from gpt_llm.config import (
+    FINAL_CHECKPOINT_FILE,
+    MERGES_PATH,
+    VOCAB_PATH,
+)
+from gpt_llm.gpt_model.model.gpt_model import GPTModel
+from gpt_llm.tokenization.tokenizer.byte_pair_level_regex_tokenizer import (
+    BytePairLevelRegexTokenizer,
+)
 from gpt_llm.user_input.user_input import get_user_input
-from gpt_llm.tokenization.tokenizer.byte_pair_level_regex_tokenizer import BytePairLevelRegexTokenizer
-from gpt_llm.parameters import CONTEXT_SIZE, D_MODEL, VOCAB_SIZE
-from gpt_llm.embeddings.embedding_table import EmbeddingTable
-import torch 
+
 
 def main() -> None:
-    """Run input, text processing, chat templating, and tokenization."""
+    """
+    End-to-end LLM inference orchestration pipeline:
+        1. Capture user prompt
+        2. Encode prompt into token IDs via BytePairLevelRegexTokenizer
+        3. Load pre-trained GPTModel checkpoint and generate new tokens
+        4. Decode generated token IDs back into readable text
+    """
     try:
-        # ------ Step 01: Capture raw user input. ------
-        user_input = get_user_input()
+        device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        if IS_DEBUG: 
-            print(f"\nUser Input : \n  {user_input} \n")
-
-        # ------ Step 02: Tokenize the user input. ------
-
-        #initialize the tokenizer
+        # ------ Step 01: Load Tokenizer & Pre-Trained GPT Model ------
         tokenizer = BytePairLevelRegexTokenizer()
+        tokenizer.load(vocab_file=VOCAB_PATH, merges_file=MERGES_PATH)
 
-        if IS_DEBUG: 
-            print("Tokenizer initialized.")
-            print("VOCAB_SIZE : before loading files -> ", tokenizer.vocab_size)
+        model, _ = GPTModel.load(FINAL_CHECKPOINT_FILE, device=device)
 
-        # load the tokenizer with the vocab and merges files 
-        tokenizer.load("gpt_llm/tokenization/tokenizer/output_files/english_tokenizer_vocab.json",
-                       "gpt_llm/tokenization/tokenizer/output_files/english_tokenizer_merges.json")
+        # ------ Step 02: Capture Raw User Prompt ------
+        prompt: str = get_user_input()
 
-        if IS_DEBUG: 
-            print("VOCAB_SIZE : after loading files -> ", tokenizer.vocab_size)
+        # ------ Step 03: Encode Prompt -> Token IDs ------
+        prompt_ids: List[int] = tokenizer.encode(prompt)
+        if not prompt_ids:
+            raise ValueError("Encoded prompt produced zero tokens. Please enter valid text.")
 
-        # tokenize the user input
-        tokens = tokenizer.encode(user_input)
+        input_tensor: torch.Tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
 
-        if IS_DEBUG: 
-            print(f"\nTokenized Input : \n  {tokens} \n")
-            print(f"Tokenized Input Length : {len(tokens)} \n")
+        # ------ Step 04: Autoregressive Text Generation ------
+        output_tensor: torch.Tensor = model.generate(
+            prompt_ids=input_tensor,
+            max_new_tokens=100,
+            temperature=0.45,
+            top_k=20,
+        )
 
-        # decode the tokens (if de is enabled)
-        if IS_DEBUG:
-            decoded_input = tokenizer.decode(tokens)
-            print(f"\nDecoded Input : \n  {decoded_input} \n")
+        # ------ Step 05: Decode Output Tokens -> Text ------
+        generated_text: str = tokenizer.decode(output_tensor[0].tolist())
 
+        # ------ Step 06: Display Clean Terminal Output ------
+        print("\n----------------------Input-----------------------")
+        print(prompt)
+        print("----------------------- Output -------------------------------")
+        print(generated_text)
 
-        #------ Step 03: Create an embedding table and get embeddings for the tokenized input. ------
-        embedding_table = EmbeddingTable(vocab_size=VOCAB_SIZE, d_model=D_MODEL)
-
-        if IS_DEBUG:
-            print("Embedding Table initialized.")
-            print(f"Learnable Parameters: {embedding_table.num_parameters:,}")
-
-        tokens_embeddings_tensors = embedding_table(torch.tensor(tokens).unsqueeze(0))
-
-        if IS_DEBUG:
-            print(f"Token Embeddings Shape: {tokens_embeddings_tensors.shape}")
-            
-        # ------ Step 3.5: Positional embedding table
-        positional_embedding_table = PositionalEmbedding(context_size=CONTEXT_SIZE, d_model=D_MODEL)
-
-        if IS_DEBUG:
-            print("Positional Embedding Table initialized.")
-            print(f"Learnable Parameters: {positional_embedding_table.num_parameters:,}")
-
-        combined_embeddings = positional_embedding_table(tokens_embeddings_tensors)
-
-        if IS_DEBUG:
-            print(f"Combined Embeddings Shape: {combined_embeddings.shape}")
-
-    except (TypeError, ValueError, FileNotFoundError) as error:
-        print(f"Error: {error}")
+    except (TypeError, ValueError, FileNotFoundError, KeyError) as error:
+        print(f"\n[Pipeline Error] {error}")
 
 
 if __name__ == "__main__":
