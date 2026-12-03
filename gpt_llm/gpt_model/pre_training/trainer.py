@@ -1,13 +1,23 @@
 import math
+import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
+
 import torch
 import torch.nn as nn
 
+from gpt_llm.config import (
+    BEST_CHECKPOINT_FILE,
+    CHECKPOINTS_DIR,
+    CORPUS_PATH,
+    CORPUS_TOKENS_CACHED_PATH,
+    MERGES_PATH,
+    VOCAB_PATH,
+)
 from gpt_llm.gpt_model.pre_training.data_preparation import (
+    encode_and_cache_corpus,
     get_random_batch,
     load_cached_tokens,
-    prepare_token_tensor,
     split_train_val,
 )
 from gpt_llm.parameters import (
@@ -18,15 +28,27 @@ from gpt_llm.parameters import (
     EVAL_INTERVAL,
     LEARNING_RATE,
     MAX_GRAD_NORM,
+    MIN_LEARNING_RATE,
     PROGRESS_INTERVAL,
     RANDOM_SEED,
     STEPS_PER_EPOCH,
     TRAIN_SPLIT,
+    WARMUP_RATIO,
     WEIGHT_DECAY,
 )
-from gpt_llm.tokenization.tokenizer.byte_pair_level_regex_tokenizer import (
-    BytePairLevelRegexTokenizer,
-)
+from gpt_llm.tokenization.tokenizer.byte_pair_regex_tokenizer import BPRT
+
+RESUME_CHECKPOINT_FILE = CHECKPOINTS_DIR / "gpt_v2_pretrain_resume.pt"
+
+
+def format_duration(seconds: float) -> str:
+    """Formats elapsed seconds into a readable `HHh MMm SSs` or `MMm SSs` string."""
+    total_sec = max(0, int(round(seconds)))
+    hrs, rem = divmod(total_sec, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m {secs:02d}s"
+    return f"{mins:02d}m {secs:02d}s"
 
 
 def print_progress_bar(
@@ -36,16 +58,7 @@ def print_progress_bar(
     suffix: str = "",
     bar_length: int = 28,
 ) -> None:
-    """
-    Prints a clean console progress bar with percentage and step counters.
-
-    Args:
-        current (int): Current completed step count.
-        total (int): Total scheduled steps.
-        prefix (str): Text displayed before the bar.
-        suffix (str): Metrics displayed after the bar.
-        bar_length (int): Character width of the visual bar.
-    """
+    """Prints a clean console progress bar with percentage and step counters."""
     if total <= 0:
         return
 
@@ -59,33 +72,19 @@ def print_progress_bar(
 def get_cosine_warmup_lr(
     current_step: int,
     total_steps: int,
-    max_lr: float,
-    min_lr_ratio: float = 0.1,
-    warmup_ratio: float = 0.05,
+    max_lr: float = LEARNING_RATE,
+    min_lr: float = MIN_LEARNING_RATE,
+    warmup_ratio: float = WARMUP_RATIO,
 ) -> float:
     """
-    Computes the learning rate at `current_step` using:
-      1. Linear warmup from 0 -> `max_lr` during the first `warmup_ratio` of steps.
-      2. Cosine decay from `max_lr` -> `max_lr * min_lr_ratio` for remaining steps.
-
-    Args:
-        current_step (int): 1-based current optimization step.
-        total_steps (int): Total optimization steps across all epochs.
-        max_lr (float): Peak learning rate (e.g., 3e-4).
-        min_lr_ratio (float): Final minimum LR fraction of `max_lr`.
-        warmup_ratio (float): Fraction of total steps spent warming up.
-
-    Returns:
-        float: Scheduled learning rate for `current_step`.
+    Computes the learning rate at `current_step` using linear warmup from
+    0 -> `max_lr` followed by cosine annealing decay from `max_lr` -> `min_lr`.
     """
-    min_lr: float = max_lr * min_lr_ratio
     warmup_steps: int = max(1, int(total_steps * warmup_ratio))
 
-    # Phase 1: Linear Warmup (prevents early gradient shocks on random weights)
     if current_step <= warmup_steps:
         return max_lr * (current_step / warmup_steps)
 
-    # Phase 2: Cosine Annealing Decay
     progress: float = (current_step - warmup_steps) / max(1, total_steps - warmup_steps)
     progress = min(max(progress, 0.0), 1.0)
     cosine_decay: float = 0.5 * (1.0 + math.cos(math.pi * progress))
@@ -101,22 +100,7 @@ def estimate_loss(
     batch_size: int = BATCH_SIZE,
     eval_batches: int = EVAL_BATCHES,
 ) -> Dict[str, float]:
-    """
-    Evaluates average Cross-Entropy loss on both training and validation splits
-    without tracking gradients (`torch.no_grad()` + `model.eval()`).
-
-    Args:
-        model (nn.Module): GPTModel accepting `(x_batch, targets=y_batch)`.
-        train_ids (torch.Tensor): 1D training token tensor.
-        val_ids (torch.Tensor): 1D validation token tensor.
-        context_size (int): Sequence window length.
-        batch_size (int): Evaluation batch size.
-        eval_batches (int): Number of random batches averaged per split.
-
-    Returns:
-        Dict[str, float]: Dictionary with keys `'train_loss'`, `'val_loss'`,
-                          and `'val_perplexity'`.
-    """
+    """Evaluates average Cross-Entropy loss and perplexity on train and validation splits."""
     was_training: bool = model.training
     model.eval()
 
@@ -138,7 +122,6 @@ def estimate_loss(
 
         metrics[metric_name] = total_loss / eval_batches
 
-    # Perplexity = exp(val_loss); intuitive measure of effective vocabulary uncertainty
     metrics["val_perplexity"] = math.exp(min(metrics["val_loss"], 20.0))
 
     if was_training:
@@ -154,24 +137,7 @@ def train_step(
     y_batch: torch.Tensor,
     max_grad_norm: float = MAX_GRAD_NORM,
 ) -> float:
-    """
-    Executes one single gradient descent update:
-      1. Clears old gradients (`set_to_none=True` for lower CPU memory overhead).
-      2. Forward pass + Cross-Entropy loss computation.
-      3. Backpropagation (`loss.backward()`).
-      4. Global gradient norm clipping (`max_grad_norm`).
-      5. Parameter update (`optimizer.step()`).
-
-    Args:
-        model (nn.Module): GPTModel instance.
-        optimizer (torch.optim.Optimizer): AdamW optimizer.
-        x_batch (torch.Tensor): Input token IDs of shape `(batch_size, context_size)`.
-        y_batch (torch.Tensor): Shifted target IDs of shape `(batch_size, context_size)`.
-        max_grad_norm (float): Maximum allowed L2 gradient norm.
-
-    Returns:
-        float: Scalar training loss for this batch.
-    """
+    """Executes one forward pass, backward pass, gradient clipping, and optimizer step."""
     optimizer.zero_grad(set_to_none=True)
     _, loss = model(x_batch, targets=y_batch)
     loss.backward()
@@ -184,103 +150,102 @@ def _load_or_encode_corpus(
     corpus_file: str | Path,
     vocab_file: str | Path,
     merges_file: str | Path,
-    cache_path: Optional[str | Path] = None,
+    cache_path: str | Path = CORPUS_TOKENS_CACHED_PATH,
+    chunk_mb: float = 25.0,
 ) -> torch.Tensor:
     """
-    Loads cached encoded corpus tokens if available on disk; otherwise loads the
-    saved BPE tokenizer, encodes `corpus_file` into a 1D tensor, and caches it.
+    Loads cached encoded corpus tokens from `.pt` if available; otherwise streams
+    and encodes `corpus_file` in `chunk_mb` slices using `BPRT` and caches it.
     """
-    if cache_path is not None and Path(cache_path).exists():
-        print(f"Loading cached tokenized corpus from '{cache_path}'...")
-        return load_cached_tokens(cache_path)
+    cache_file = Path(cache_path)
+    if cache_file.exists():
+        print(f"Loading cached tokenized corpus from '{cache_file}'...")
+        return load_cached_tokens(cache_file)
 
-    corpus_path = Path(corpus_file)
-    if not corpus_path.exists():
-        raise FileNotFoundError(f"Corpus file not found: {corpus_path}")
-
-    print(f"Encoding corpus '{corpus_path.name}' with saved BPE tokenizer...")
-    tokenizer = BytePairLevelRegexTokenizer()
+    print(f"Cache not found. Streaming & encoding '{Path(corpus_file).name}' via BPRT...")
+    tokenizer = BPRT()
     tokenizer.load(vocab_file=vocab_file, merges_file=merges_file)
 
-    raw_text: str = corpus_path.read_text(encoding="utf-8")
-    encoded_ids: List[int] = tokenizer.encode(raw_text)
+    return encode_and_cache_corpus(
+        corpus_file=corpus_file,
+        tokenizer=tokenizer,
+        save_path=cache_file,
+        chunk_mb=chunk_mb,
+    )
 
-    return prepare_token_tensor(token_ids=encoded_ids, save_path=cache_path)
+
+def _save_checkpoint_state(
+    model: nn.Module,
+    save_path: str | Path,
+    optimizer: torch.optim.Optimizer,
+    current_step: int,
+    best_val_loss: float,
+    history: Dict[str, List[float]],
+    total_training_seconds: float,
+) -> None:
+    """Persists model weights, optimizer state, step counter, loss history, and cumulative time."""
+    if not hasattr(model, "save"):
+        return
+    model.save(
+        file_path=save_path,
+        optimizer_state=optimizer.state_dict(),
+        metadata={
+            "current_step": current_step,
+            "best_val_loss": best_val_loss,
+            "history": history,
+            "total_training_seconds": total_training_seconds,
+        },
+    )
 
 
 def train_model(
     model: nn.Module,
-    corpus_file: str | Path,
-    vocab_file: str | Path,
-    merges_file: str | Path,
-    token_cache_file: Optional[str | Path] = None,
-    checkpoint_save_path: Optional[str | Path] = None,
+    corpus_file: str | Path = CORPUS_PATH,
+    vocab_file: str | Path = VOCAB_PATH,
+    merges_file: str | Path = MERGES_PATH,
+    token_cache_file: str | Path = CORPUS_TOKENS_CACHED_PATH,
+    checkpoint_save_path: Optional[str | Path] = BEST_CHECKPOINT_FILE,
+    resume_checkpoint_path: Optional[str | Path] = RESUME_CHECKPOINT_FILE,
+    resume: bool = True,
     epochs: int = EPOCHS,
     steps_per_epoch: int = STEPS_PER_EPOCH,
     batch_size: int = BATCH_SIZE,
     context_size: int = CONTEXT_SIZE,
     train_split: float = TRAIN_SPLIT,
     learning_rate: float = LEARNING_RATE,
+    min_learning_rate: float = MIN_LEARNING_RATE,
+    warmup_ratio: float = WARMUP_RATIO,
     weight_decay: float = WEIGHT_DECAY,
     max_grad_norm: float = MAX_GRAD_NORM,
     eval_interval: int = EVAL_INTERVAL,
     eval_batches: int = EVAL_BATCHES,
     progress_interval: int = PROGRESS_INTERVAL,
+    chunk_mb: float = 25.0,
     seed: int = RANDOM_SEED,
     device: Optional[torch.device | str] = None,
 ) -> Dict[str, object]:
     """
-    End-to-end Pre-Training Pipeline for GPTModel.
-
-    Takes a model and raw corpus path, handles tokenization/caching, performs the
-    chronological train/validation split, configures AdamW + warmup/cosine LR
-    scheduling, executes training with gradient clipping, runs periodic validation
-    evaluations, and saves the best checkpoint automatically.
-
-    Args:
-        model (nn.Module): Initialized GPTModel instance.
-        corpus_file (str | Path): Path to raw UTF-8 text corpus (e.g., `merged_corpus.txt`).
-        vocab_file (str | Path): Path to saved `*_vocab.json`.
-        merges_file (str | Path): Path to saved `*_merges.json`.
-        token_cache_file (Optional[str | Path]): Optional `.pt` cache path for encoded corpus IDs.
-        checkpoint_save_path (Optional[str | Path]): Optional path to save best model checkpoint.
-        epochs (int): Number of training epochs (defaults to `PARAMETERS.EPOCHS`).
-        steps_per_epoch (int): Gradient updates per epoch (`PARAMETERS.STEPS_PER_EPOCH`).
-        batch_size (int): Sequences per step (`PARAMETERS.BATCH_SIZE`).
-        context_size (int): Sequence length (`PARAMETERS.CONTEXT_SIZE`).
-        train_split (float): Train/val split ratio (`PARAMETERS.TRAIN_SPLIT`).
-        learning_rate (float): Peak AdamW learning rate (`PARAMETERS.LEARNING_RATE`).
-        weight_decay (float): AdamW weight decay (`PARAMETERS.WEIGHT_DECAY`).
-        max_grad_norm (float): Gradient clipping norm (`PARAMETERS.MAX_GRAD_NORM`).
-        eval_interval (int): Run validation evaluation every N steps (`PARAMETERS.EVAL_INTERVAL`).
-        eval_batches (int): Batches averaged per evaluation (`PARAMETERS.EVAL_BATCHES`).
-        progress_interval (int): Print progress bar every N steps (`PARAMETERS.PROGRESS_INTERVAL`).
-        seed (int): Random seed (`PARAMETERS.RANDOM_SEED`).
-        device (Optional[torch.device | str]): Compute device ('cpu' or 'cuda').
-
-    Returns:
-        Dict[str, object]: Dictionary containing `'history'` (`train_loss`, `val_loss`,
-                           `eval_steps`), `'best_val_loss'`, and `'optimizer'`.
+    End-to-end Pre-Training Pipeline for GPTModel supporting large streaming corpora,
+    automatic pause/resume, cumulative time tracking, and Ctrl+C graceful checkpoint saving.
     """
     torch.manual_seed(seed)
 
     target_device = torch.device(device) if device is not None else torch.device("cpu")
     model.to(target_device)
 
-    # Step 1: Load or encode corpus into a 1D tensor and split into train / val
+    # Step 1: Load cached int32 token stream (or stream-encode corpus) and split train/val
     corpus_tensor: torch.Tensor = _load_or_encode_corpus(
         corpus_file=corpus_file,
         vocab_file=vocab_file,
         merges_file=merges_file,
         cache_path=token_cache_file,
+        chunk_mb=chunk_mb,
     )
     train_ids, val_ids = split_train_val(
         token_stream=corpus_tensor,
         train_ratio=train_split,
         context_size=context_size,
     )
-    train_ids = train_ids.to(target_device)
-    val_ids = val_ids.to(target_device)
 
     # Step 2: Initialize AdamW optimizer
     optimizer = torch.optim.AdamW(
@@ -292,6 +257,7 @@ def train_model(
     total_steps: int = epochs * steps_per_epoch
     current_step: int = 0
     best_val_loss: float = float("inf")
+    previous_elapsed_seconds: float = 0.0
 
     history: Dict[str, List[float]] = {
         "step_train_loss": [],
@@ -299,6 +265,28 @@ def train_model(
         "eval_val_loss": [],
         "eval_steps": [],
     }
+
+    # Step 2.5: Restore model + optimizer + step progress + cumulative time if resuming
+    resume_file = Path(resume_checkpoint_path) if resume_checkpoint_path is not None else None
+    if resume and resume_file is not None and resume_file.exists():
+        checkpoint: Dict[str, Any] = torch.load(
+            resume_file, map_location=target_device, weights_only=True
+        )
+        model.load_state_dict(checkpoint["state_dict"])
+        if checkpoint.get("optimizer_state") is not None:
+            optimizer.load_state_dict(checkpoint["optimizer_state"])
+        meta: Dict[str, Any] = checkpoint.get("metadata") or {}
+        current_step = int(meta.get("current_step", 0))
+        best_val_loss = float(meta.get("best_val_loss", float("inf")))
+        previous_elapsed_seconds = float(meta.get("total_training_seconds", 0.0))
+        if "history" in meta and isinstance(meta["history"], dict):
+            history = meta["history"]
+        print(
+            f"[Resume] Restored checkpoint from '{resume_file}'\n"
+            f"         Step: {current_step}/{total_steps} | "
+            f"Best Val Loss: {best_val_loss:.4f} | "
+            f"Prior Time: {format_duration(previous_elapsed_seconds)}"
+        )
 
     param_count: int = sum(p.numel() for p in model.parameters())
     print("\n" + "=" * 72)
@@ -309,23 +297,38 @@ def train_model(
     )
     print("=" * 72)
 
-    # Step 3: Main Sequential Training Loop with Periodic Validation
-    for epoch in range(1, epochs + 1):
-        model.train()
+    if current_step >= total_steps:
+        print(f"Training already reached target {total_steps} steps. Nothing left to run.")
+        return {
+            "history": history,
+            "best_val_loss": best_val_loss,
+            "optimizer": optimizer,
+            "current_step": current_step,
+            "session_seconds": 0.0,
+            "total_training_seconds": previous_elapsed_seconds,
+        }
 
-        for _ in range(1, steps_per_epoch + 1):
+    # Step 3: Main Sequential Training Loop with Periodic Validation & Ctrl+C Save
+    session_start_time: float = time.perf_counter()
+    start_step: int = current_step
+    tokens_per_step: int = batch_size * context_size
+
+    try:
+        while current_step < total_steps:
+            model.train()
             current_step += 1
+            epoch: int = ((current_step - 1) // steps_per_epoch) + 1
 
-            # Update learning rate according to Linear Warmup + Cosine Decay schedule
             scheduled_lr: float = get_cosine_warmup_lr(
                 current_step=current_step,
                 total_steps=total_steps,
                 max_lr=learning_rate,
+                min_lr=min_learning_rate,
+                warmup_ratio=warmup_ratio,
             )
             for param_group in optimizer.param_groups:
                 param_group["lr"] = scheduled_lr
 
-            # Sample random 1-token shifted training batch
             x_batch, y_batch = get_random_batch(
                 token_stream=train_ids,
                 context_size=context_size,
@@ -333,7 +336,6 @@ def train_model(
                 device=target_device,
             )
 
-            # Execute forward pass, loss, backpropagation, gradient clipping & step
             step_loss: float = train_step(
                 model=model,
                 optimizer=optimizer,
@@ -343,16 +345,25 @@ def train_model(
             )
             history["step_train_loss"].append(step_loss)
 
-            # Display training progress bar at configured intervals
             if current_step % progress_interval == 0 or current_step == total_steps:
+                session_elapsed: float = time.perf_counter() - session_start_time
+                steps_done_this_session: int = max(1, current_step - start_step)
+                sec_per_step: float = session_elapsed / steps_done_this_session
+                tok_per_sec: float = tokens_per_step / max(sec_per_step, 1e-6)
+                eta_sec: float = sec_per_step * (total_steps - current_step)
+                total_elapsed: float = previous_elapsed_seconds + session_elapsed
+
                 print_progress_bar(
                     current=current_step,
                     total=total_steps,
                     prefix=f"Epoch {epoch}/{epochs}",
-                    suffix=f"lr: {scheduled_lr:.6f} | step_loss: {step_loss:.4f}",
+                    suffix=(
+                        f"lr: {scheduled_lr:.6f} | loss: {step_loss:.4f} | "
+                        f"{tok_per_sec:,.0f} tok/s | elapsed: {format_duration(total_elapsed)} | "
+                        f"ETA: {format_duration(eta_sec)}"
+                    ),
                 )
 
-            # Pause briefly to evaluate Train vs. Val loss and save best checkpoint
             if current_step % eval_interval == 0 or current_step == total_steps:
                 eval_metrics: Dict[str, float] = estimate_loss(
                     model=model,
@@ -370,25 +381,81 @@ def train_model(
                 history["eval_train_loss"].append(t_loss)
                 history["eval_val_loss"].append(v_loss)
 
+                cumulative_seconds: float = previous_elapsed_seconds + (
+                    time.perf_counter() - session_start_time
+                )
+
                 saved_note: str = ""
                 if v_loss < best_val_loss:
                     best_val_loss = v_loss
-                    if checkpoint_save_path is not None and hasattr(model, "save"):
-                        model.save(checkpoint_save_path)
+                    if checkpoint_save_path is not None:
+                        _save_checkpoint_state(
+                            model=model,
+                            save_path=checkpoint_save_path,
+                            optimizer=optimizer,
+                            current_step=current_step,
+                            best_val_loss=best_val_loss,
+                            history=history,
+                            total_training_seconds=cumulative_seconds,
+                        )
                         saved_note = " | [Best Checkpoint Saved]"
+
+                # Always update latest resume checkpoint at eval boundaries
+                if resume_file is not None:
+                    _save_checkpoint_state(
+                        model=model,
+                        save_path=resume_file,
+                        optimizer=optimizer,
+                        current_step=current_step,
+                        best_val_loss=best_val_loss,
+                        history=history,
+                        total_training_seconds=cumulative_seconds,
+                    )
 
                 print(
                     f"  --> [Eval @ Step {current_step}/{total_steps}] "
                     f"Train Loss: {t_loss:.4f} | Val Loss: {v_loss:.4f} | "
-                    f"Perplexity: {ppl:.2f}{saved_note}"
+                    f"Perplexity: {ppl:.2f} | Total Time: {format_duration(cumulative_seconds)}"
+                    f"{saved_note}"
                 )
 
+    except KeyboardInterrupt:
+        session_seconds = time.perf_counter() - session_start_time
+        total_training_seconds = previous_elapsed_seconds + session_seconds
+        print(f"\n\n[Paused via Ctrl+C @ Step {current_step}/{total_steps}]")
+        if resume_file is not None:
+            _save_checkpoint_state(
+                model=model,
+                save_path=resume_file,
+                optimizer=optimizer,
+                current_step=current_step,
+                best_val_loss=best_val_loss,
+                history=history,
+                total_training_seconds=total_training_seconds,
+            )
+            print(f"[Saved Resume Checkpoint] -> {resume_file}")
+            print(
+                f"[Time Logged] Session: {format_duration(session_seconds)} | "
+                f"Cumulative Total: {format_duration(total_training_seconds)}"
+            )
+            print("Run the same pre-train command again to resume from this exact step.")
+
+    session_seconds = time.perf_counter() - session_start_time
+    total_training_seconds = previous_elapsed_seconds + session_seconds
+
     print("=" * 72)
-    print(f"Pre-Training Complete! Best Validation Loss: {best_val_loss:.4f}")
+    print(
+        f"Pre-Training Stopped/Complete @ Step {current_step}/{total_steps} | "
+        f"Best Val Loss: {best_val_loss:.4f} | "
+        f"Total Time: {format_duration(total_training_seconds)}"
+    )
     print("=" * 72)
 
     return {
         "history": history,
         "best_val_loss": best_val_loss,
         "optimizer": optimizer,
+        "current_step": current_step,
+        "session_seconds": session_seconds,
+        "total_training_seconds": total_training_seconds,
     }
