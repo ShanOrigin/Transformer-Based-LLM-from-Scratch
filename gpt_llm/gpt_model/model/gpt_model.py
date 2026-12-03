@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -14,10 +15,13 @@ from gpt_llm.gpt_model.model.generation import generate_sequence
 from gpt_llm.parameters import (
     CONTEXT_SIZE,
     D_MODEL,
+    DROPOUT,
     EXPANSION_FACTOR,
     INIT_STD,
     NUM_HEADS,
     NUM_LAYERS,
+    SFT_IGNORE_INDEX,
+    TIE_WEIGHTS,
     VOCAB_SIZE,
 )
 from gpt_llm.transformer.transformer_block import TransformerBlock
@@ -28,23 +32,13 @@ class GPTModel(nn.Module):
     Complete Decoder-Only Generative Pre-trained Transformer (GPT) Architecture.
 
     Assembles all neural network layers in sequence:
-        1. `EmbeddingTable`: Converts integer token IDs into dense vectors.
-        2. `PositionalEmbedding`: Adds learned absolute positional embeddings.
-        3. `blocks`: Stack of `num_layers` identical `TransformerBlock` decoders.
-        4. `final_norm`: Final `nn.LayerNorm` stabilizing pre-head activations.
-        5. `lm_head`: Linear projection mapping `d_model` -> `vocab_size` logits.
-
-    Delegates autoregressive generation to `generation.generate_sequence` and
-    checkpoint serialization to `checkpoints.save_model_checkpoint` /
-    `checkpoints.load_model_checkpoint`.
-
-    Attributes:
-        vocab_size (int): Tokenizer vocabulary size.
-        d_model (int): Embedding dimensionality per token.
-        context_size (int): Maximum sequence length (block_size).
-        num_heads (int): Number of parallel attention heads per Transformer block.
-        num_layers (int): Number of stacked Transformer blocks.
-        expansion_factor (int): Feed-forward hidden dimension expansion factor.
+    1. `EmbeddingTable`: Converts integer token IDs into dense vectors.
+    2. `PositionalEmbedding`: Adds learned absolute positional embeddings.
+    3. `emb_dropout`: Regularizes combined token + positional embeddings.
+    4. `blocks`: Stack of `num_layers` identical `TransformerBlock` decoders.
+    5. `final_norm`: Final `nn.LayerNorm` stabilizing pre-head activations.
+    6. `lm_head`: Linear projection mapping `d_model` -> `vocab_size` logits
+       (optionally weight-tied with `token_embedding.table`).
     """
 
     def __init__(
@@ -55,23 +49,10 @@ class GPTModel(nn.Module):
         num_heads: int = NUM_HEADS,
         num_layers: int = NUM_LAYERS,
         expansion_factor: int = EXPANSION_FACTOR,
+        dropout: float = DROPOUT,
+        tie_weights: bool = TIE_WEIGHTS,
         init_std: float = INIT_STD,
     ) -> None:
-        """
-        Initializes the GPTModel layers and default weights.
-
-        Args:
-            vocab_size (int): Size of token vocabulary. Defaults to `VOCAB_SIZE`.
-            d_model (int): Embedding vector width per token. Defaults to `D_MODEL`.
-            context_size (int): Maximum context window length. Defaults to `CONTEXT_SIZE`.
-            num_heads (int): Parallel attention heads per block. Defaults to `NUM_HEADS`.
-            num_layers (int): Stacked Transformer blocks. Defaults to `NUM_LAYERS`.
-            expansion_factor (int): MLP expansion multiplier. Defaults to `EXPANSION_FACTOR`.
-            init_std (float): Gaussian initialization std dev. Defaults to `INIT_STD`.
-
-        Raises:
-            ValueError: If any architectural dimension is <= 0.
-        """
         super().__init__()
 
         if vocab_size <= 0:
@@ -86,6 +67,8 @@ class GPTModel(nn.Module):
             raise ValueError(f"num_layers must be positive, got {num_layers}.")
         if expansion_factor <= 0:
             raise ValueError(f"expansion_factor must be positive, got {expansion_factor}.")
+        if not (0.0 <= dropout < 1.0):
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}.")
         if init_std <= 0:
             raise ValueError(f"init_std must be positive, got {init_std}.")
 
@@ -95,8 +78,10 @@ class GPTModel(nn.Module):
         self.num_heads: int = num_heads
         self.num_layers: int = num_layers
         self.expansion_factor: int = expansion_factor
+        self.dropout: float = dropout
+        self.tie_weights: bool = tie_weights
 
-        # Step 1: Token & Positional Embedding Layers
+        # Step 1: Token & Positional Embedding Layers + Embedding Dropout
         self.token_embedding: EmbeddingTable = EmbeddingTable(
             vocab_size=vocab_size,
             d_model=d_model,
@@ -107,6 +92,7 @@ class GPTModel(nn.Module):
             d_model=d_model,
             init_std=init_std,
         )
+        self.emb_dropout: nn.Dropout = nn.Dropout(p=dropout)
 
         # Step 2: Stack of `num_layers` Transformer Decoder Blocks
         block_list: List[TransformerBlock] = []
@@ -125,43 +111,34 @@ class GPTModel(nn.Module):
         # Step 3: Final LayerNorm & Language Model Projection Head
         self.final_norm: nn.LayerNorm = nn.LayerNorm(d_model)
         self.lm_head: nn.Linear = nn.Linear(d_model, vocab_size, bias=False)
-        nn.init.normal_(self.lm_head.weight, mean=0.0, std=init_std)
+
+        if self.tie_weights:
+            # Share embedding lookup weights and output projection weights (~2.1M params saved)
+            self.lm_head.weight = self.token_embedding.table.weight
+        else:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=init_std)
 
     def forward(
         self,
         token_ids: torch.Tensor,
         targets: Optional[torch.Tensor] = None,
+        ignore_index: int = SFT_IGNORE_INDEX,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         Executes a forward pass through the GPT stack.
-
-        - When `targets` is `None` (inference): returns `(logits, None)`.
-        - When `targets` is provided (training/eval): computes Causal Language
-          Modeling Cross-Entropy loss and returns `(logits, loss)`.
-
-        Args:
-            token_ids (torch.Tensor): 2D integer tensor of shape `(batch_size, seq_len)`.
-            targets (Optional[torch.Tensor]): Optional 2D shifted target IDs of shape
-                                              `(batch_size, seq_len)`.
-
-        Returns:
-            Tuple[torch.Tensor, Optional[torch.Tensor]]:
-                - logits: Vocabulary prediction scores of shape `(batch_size, seq_len, vocab_size)`.
-                - loss: Scalar Cross-Entropy loss if `targets` is provided, else `None`.
+        Supports `ignore_index` (default `-100`) so both pre-training and masked
+        SFT conversation loss work through the same forward pass.
         """
-        # 1. Embed token IDs and inject positional vectors -> (B, T, d_model)
         x: torch.Tensor = self.token_embedding(token_ids)
         x = self.positional_embedding(x)
+        x = self.emb_dropout(x)
 
-        # 2. Pass sequentially through all stacked Transformer blocks
         for block in self.blocks:
             x = block(x)
 
-        # 3. Final normalization and projection to vocabulary logits -> (B, T, vocab_size)
         x = self.final_norm(x)
         logits: torch.Tensor = self.lm_head(x)
 
-        # 4. Compute Cross-Entropy loss when target next-token IDs are supplied
         loss: Optional[torch.Tensor] = None
         if targets is not None:
             if targets.shape != token_ids.shape:
@@ -173,6 +150,7 @@ class GPTModel(nn.Module):
             loss = F.cross_entropy(
                 logits.view(batch_size * seq_len, vocab_size),
                 targets.reshape(batch_size * seq_len).to(torch.long),
+                ignore_index=ignore_index,
             )
 
         return logits, loss
@@ -183,19 +161,9 @@ class GPTModel(nn.Module):
         max_new_tokens: int,
         temperature: float = 1.0,
         top_k: Optional[int] = None,
+        stop_token_id: Optional[int] = None,
     ) -> torch.Tensor:
-        """
-        Autoregressively generates `max_new_tokens` tokens following `prompt_ids`.
-
-        Args:
-            prompt_ids (torch.Tensor): 2D integer tensor of shape `(batch_size, seq_len)`.
-            max_new_tokens (int): Number of new tokens to generate.
-            temperature (float): Sampling temperature (> 0). Defaults to 1.0.
-            top_k (Optional[int]): Optional top-k candidate cutoff.
-
-        Returns:
-            torch.Tensor: Extended token sequence of shape `(batch_size, seq_len + max_new_tokens)`.
-        """
+        """Autoregressively generates up to `max_new_tokens` tokens following `prompt_ids`."""
         return generate_sequence(
             model=self,
             prompt_ids=prompt_ids,
@@ -203,6 +171,7 @@ class GPTModel(nn.Module):
             context_size=self.context_size,
             temperature=temperature,
             top_k=top_k,
+            stop_token_id=stop_token_id,
         )
 
     def get_config(self) -> Dict[str, Any]:
@@ -214,6 +183,8 @@ class GPTModel(nn.Module):
             "num_heads": self.num_heads,
             "num_layers": self.num_layers,
             "expansion_factor": self.expansion_factor,
+            "dropout": self.dropout,
+            "tie_weights": self.tie_weights,
         }
 
     def save(
@@ -222,18 +193,7 @@ class GPTModel(nn.Module):
         optimizer_state: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Path:
-        """
-        Saves model configuration, learned weights, and optional optimizer/training
-        metadata to disk via `checkpoints.save_model_checkpoint`.
-
-        Args:
-            file_path (str | Path): Destination `.pt` checkpoint path.
-            optimizer_state (Optional[Dict[str, Any]]): Optional optimizer state dict.
-            metadata (Optional[Dict[str, Any]]): Optional training history or metrics.
-
-        Returns:
-            Path: Resolved path where the checkpoint was saved.
-        """
+        """Saves model configuration, weights, and optional optimizer/training metadata."""
         return save_model_checkpoint(
             file_path=file_path,
             config=self.get_config(),
@@ -248,19 +208,7 @@ class GPTModel(nn.Module):
         file_path: str | Path,
         device: torch.device | str = "cpu",
     ) -> Tuple["GPTModel", Dict[str, Any]]:
-        """
-        Reconstructs a `GPTModel` and loads its learned weights from disk.
-
-        Args:
-            file_path (str | Path): Path to a saved `.pt` checkpoint file.
-            device (torch.device | str): Target device ('cpu' or 'cuda').
-
-        Returns:
-            Tuple[GPTModel, Dict[str, Any]]:
-                - model: Restored `GPTModel` moved to `device`.
-                - artifact: Full checkpoint dictionary (for accessing `optimizer_state`
-                            or `metadata` if needed).
-        """
+        """Reconstructs a `GPTModel` and loads its learned weights from disk."""
         target_device = torch.device(device)
         artifact: Dict[str, Any] = load_model_checkpoint(
             file_path=file_path,
@@ -275,13 +223,13 @@ class GPTModel(nn.Module):
 
     @property
     def num_parameters(self) -> int:
-        """Returns the total number of learnable parameters in the GPTModel."""
+        """Returns the total number of unique learnable parameters in the GPTModel."""
         return sum(p.numel() for p in self.parameters())
 
     def extra_repr(self) -> str:
         return (
             f"vocab_size={self.vocab_size}, d_model={self.d_model}, "
             f"context_size={self.context_size}, num_heads={self.num_heads}, "
-            f"num_layers={self.num_layers}"
+            f"num_layers={self.num_layers}, expansion_factor={self.expansion_factor}, "
+            f"dropout={self.dropout}, tie_weights={self.tie_weights}"
         )
-
