@@ -1,118 +1,123 @@
+
 import torch
 import torch.nn as nn
+
+from gpt_llm.parameters import VOCAB_SIZE, D_MODEL, INIT_STD
 
 
 class EmbeddingTable(nn.Module):
     """
-    Learnable Token Embedding Table for converting discrete token IDs into
-    dense continuous vector representations.
+    Learnable token embedding table.
 
-    Maps a 2D batch of integer token IDs with shape (batch_size, seq_len)
-    into a 3D floating-point tensor with shape (batch_size, seq_len, d_model)
-    via direct row lookup.
+    Converts token IDs into dense vector representations.
 
-    Attributes:
-        vocab_size (int): Total number of unique tokens in the vocabulary.
-        d_model (int): Dimensionality of each token's dense embedding vector.
-        table (nn.Embedding): Underlying learnable lookup matrix of shape
-                              (vocab_size, d_model).
+    Input:
+        (batch_size, sequence_length)
+
+    Output:
+        (batch_size, sequence_length, d_model)
+
+    The embedding matrix can also be shared with the language-model
+    output projection when TIE_WEIGHTS is enabled.
     """
 
     def __init__(
         self,
-        vocab_size: int,
-        d_model: int,
-        init_std: float = 0.02,
+        vocab_size: int = VOCAB_SIZE,
+        d_model: int = D_MODEL,
+        init_std: float = INIT_STD,
     ) -> None:
-        """
-        Initializes the token embedding lookup table with Gaussian weights.
-
-        Args:
-            vocab_size (int): Size of the tokenizer vocabulary (e.g., 8192).
-            d_model (int): Embedding vector dimension per token (e.g., 128).
-            init_std (float): Standard deviation for normal weight initialization.
-                              Defaults to 0.02 (standard GPT initialization).
-
-        Raises:
-            ValueError: If vocab_size <= 0, d_model <= 0, or init_std <= 0.
-        """
         super().__init__()
 
+        # Validate configuration.
         if vocab_size <= 0:
-            raise ValueError(f"vocab_size must be positive, got {vocab_size}.")
+            raise ValueError("vocab_size must be positive.")
+
         if d_model <= 0:
-            raise ValueError(f"d_model must be positive, got {d_model}.")
+            raise ValueError("d_model must be positive.")
+
         if init_std <= 0:
-            raise ValueError(f"init_std must be positive, got {init_std}.")
+            raise ValueError("init_std must be positive.")
 
-        self.vocab_size: int = vocab_size
-        self.d_model: int = d_model
+        self.vocab_size = vocab_size
+        self.d_model = d_model
 
-        # Create the learnable lookup matrix: shape (vocab_size, d_model)
-        self.table: nn.Embedding = nn.Embedding(
-            num_embeddings=self.vocab_size,
-            embedding_dim=self.d_model,
+        # Learnable token embedding matrix.
+        # Shape: (vocab_size, d_model)
+        self.table = nn.Embedding(
+            num_embeddings=vocab_size,
+            embedding_dim=d_model,
         )
 
-        self._init_weights(std=init_std)
+        self._init_weights(init_std)
 
     def _init_weights(self, std: float) -> None:
         """
-        Initializes embedding table weights from a zero-mean normal distribution
-        N(0, std^2) for stable gradient flow during early training.
-
-        Args:
-            std (float): Standard deviation of the normal distribution.
+        Initialize embeddings using a zero-mean normal distribution.
         """
-        nn.init.normal_(self.table.weight, mean=0.0, std=std)
+
+        nn.init.normal_(
+            self.table.weight,
+            mean=0.0,
+            std=std,
+        )
 
     def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
         """
-        Looks up dense embedding vectors for a batch of integer token ID sequences.
+        Convert token IDs into dense embedding vectors.
 
         Args:
-            token_ids (torch.Tensor): 2D integer tensor of token IDs with shape
-                                      (batch_size, seq_len). Values must lie in
-                                      [0, vocab_size - 1].
+            token_ids:
+                Integer tensor of shape (batch_size, sequence_length).
 
         Returns:
-            torch.Tensor: 3D float tensor of token embeddings with shape
-                          (batch_size, seq_len, d_model).
-
-        Raises:
-            TypeError: If token_ids is not a PyTorch integer tensor.
-            ValueError: If token_ids is not 2D or contains IDs outside [0, vocab_size - 1].
+            Tensor of shape (batch_size, sequence_length, d_model).
         """
-        if token_ids.dtype not in (torch.int64, torch.int32, torch.int16, torch.uint8):
-            raise TypeError(
-                f"token_ids must be an integer tensor (e.g., torch.long), got {token_ids.dtype}."
-            )
 
+        # Validate input dimensions.
         if token_ids.ndim != 2:
             raise ValueError(
-                f"Expected 2D input tensor (batch_size, seq_len), got shape {tuple(token_ids.shape)}."
+                f"Expected 2D token IDs, got shape {tuple(token_ids.shape)}."
             )
 
-        if token_ids.numel() > 0:
-            min_id = int(token_ids.min().item())
-            max_id = int(token_ids.max().item())
-            if min_id < 0 or max_id >= self.vocab_size:
-                raise ValueError(
-                    f"Token IDs must be within [0, {self.vocab_size - 1}], "
-                    f"got range [{min_id}, {max_id}]."
-                )
+        # Validate integer data type.
+        if token_ids.dtype not in (
+            torch.int64,
+            torch.int32,
+            torch.int16,
+            torch.uint8,
+        ):
+            raise TypeError(
+                f"Expected integer token IDs, got {token_ids.dtype}."
+            )
 
-        # nn.Embedding expects torch.long (int64) indices
+        # Embedding lookup requires torch.long indices.
         if token_ids.dtype != torch.long:
             token_ids = token_ids.to(torch.long)
 
+        # Perform embedding lookup.
         return self.table(token_ids)
 
     @property
+    def weight(self) -> nn.Parameter:
+        """
+        Exposes the underlying embedding weights.
+
+        Useful for weight tying with the language-model output head.
+        """
+
+        return self.table.weight
+
+    @property
     def num_parameters(self) -> int:
-        """Returns the total number of learnable parameters in the embedding table."""
+        """Returns the number of learnable embedding parameters."""
+
         return self.vocab_size * self.d_model
 
     def extra_repr(self) -> str:
-        """Provides a clean summary string when printing the module."""
-        return f"vocab_size={self.vocab_size}, d_model={self.d_model}"
+        """Returns embedding configuration."""
+
+        return (
+            f"vocab_size={self.vocab_size}, "
+            f"d_model={self.d_model}"
+        )
