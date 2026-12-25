@@ -1,146 +1,281 @@
-import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from gpt_llm.parameters import (
+    D_MODEL,
+    CONTEXT_SIZE,
+    INIT_STD,
+)
+
 
 class SelfAttentionHead(nn.Module):
     """
-    Single Head of Causal (Masked) Scaled Dot-Product Self-Attention.
+    Single Head of Causal Scaled Dot-Product Self-Attention.
 
-    Projects input embeddings of shape (batch_size, seq_len, d_model) into
-    Query (Q), Key (K), and Value (V) representations of dimension `head_dim`,
-    computes scaled affinity scores, applies a lower-triangular causal mask so
-    tokens cannot attend to future positions, and aggregates Value vectors.
+    Projects input embeddings into Query (Q), Key (K), and Value (V)
+    representations, calculates attention scores, and aggregates
+    contextual information using causal self-attention.
+
+    Future positions are masked automatically using PyTorch's
+    optimized scaled_dot_product_attention implementation.
+
+    Input:
+        (batch_size, seq_len, d_model)
+
+    Output:
+        (batch_size, seq_len, head_dim)
 
     Attributes:
-        d_model (int): Input embedding dimensionality.
-        head_dim (int): Dimensionality of Q, K, and V projections for this head.
-        context_size (int): Maximum sequence length supported by the causal mask.
-        scale (float): Scaling factor 1.0 / sqrt(head_dim) for dot-product stability.
+        d_model: Input embedding dimension.
+        head_dim: Dimension of Query, Key, and Value vectors.
+        context_size: Maximum supported sequence length.
+        scale: Attention scaling factor.
     """
 
     def __init__(
         self,
-        d_model: int,
         head_dim: int,
-        context_size: int,
-        init_std: float = 0.02,
+        d_model: int = D_MODEL,
+        context_size: int = CONTEXT_SIZE,
+        init_std: float = INIT_STD,
     ) -> None:
         """
-        Initializes Query, Key, and Value linear projections and registers the
-        lower-triangular causal mask buffer.
+        Initialize a single causal self-attention head.
 
         Args:
-            d_model (int): Model embedding dimension (e.g., 128).
-            head_dim (int): Output dimension of this single attention head (e.g., 32).
-            context_size (int): Maximum sequence length (block_size, e.g., 128).
-            init_std (float): Standard deviation for Gaussian weight initialization.
+            head_dim: Dimension of the attention head.
+            d_model: Input embedding dimension.
+            context_size: Maximum supported sequence length.
+            init_std: Standard deviation for weight initialization.
 
         Raises:
-            ValueError: If d_model <= 0, head_dim <= 0, context_size <= 0, or init_std <= 0.
+            ValueError: If any dimension or initialization value is invalid.
         """
+
         super().__init__()
 
+        # ---------------------------------------------------------
+        # 1. Validate configuration
+        # ---------------------------------------------------------
+
         if d_model <= 0:
-            raise ValueError(f"d_model must be positive, got {d_model}.")
+            raise ValueError(
+                f"d_model must be positive, got {d_model}."
+            )
+
         if head_dim <= 0:
-            raise ValueError(f"head_dim must be positive, got {head_dim}.")
+            raise ValueError(
+                f"head_dim must be positive, got {head_dim}."
+            )
+
         if context_size <= 0:
-            raise ValueError(f"context_size must be positive, got {context_size}.")
+            raise ValueError(
+                f"context_size must be positive, got {context_size}."
+            )
+
         if init_std <= 0:
-            raise ValueError(f"init_std must be positive, got {init_std}.")
+            raise ValueError(
+                f"init_std must be positive, got {init_std}."
+            )
 
-        self.d_model: int = d_model
-        self.head_dim: int = head_dim
-        self.context_size: int = context_size
-        self.scale: float = 1.0 / math.sqrt(head_dim)
+        # ---------------------------------------------------------
+        # 2. Store configuration
+        # ---------------------------------------------------------
 
-        # Learned linear projections without bias (standard GPT convention)
-        self.query_proj: nn.Linear = nn.Linear(d_model, head_dim, bias=False)
-        self.key_proj: nn.Linear = nn.Linear(d_model, head_dim, bias=False)
-        self.value_proj: nn.Linear = nn.Linear(d_model, head_dim, bias=False)
+        self.d_model = d_model
+        self.head_dim = head_dim
+        self.context_size = context_size
 
-        # Register lower-triangular causal mask as a non-trainable buffer
-        # Moves automatically with .to(device) alongside model parameters
-        causal_mask: torch.Tensor = torch.tril(
-            torch.ones((context_size, context_size), dtype=torch.bool)
+        # Scale stabilizes dot-product attention scores.
+        self.scale = head_dim ** -0.5
+
+        # ---------------------------------------------------------
+        # 3. Query, Key and Value projections
+        # ---------------------------------------------------------
+
+        # Input:  (B, S, D_MODEL)
+        # Output: (B, S, HEAD_DIM)
+
+        self.query_proj = nn.Linear(
+            in_features=d_model,
+            out_features=head_dim,
+            bias=False,
         )
-        self.register_buffer("causal_mask", causal_mask)
+
+        self.key_proj = nn.Linear(
+            in_features=d_model,
+            out_features=head_dim,
+            bias=False,
+        )
+
+        self.value_proj = nn.Linear(
+            in_features=d_model,
+            out_features=head_dim,
+            bias=False,
+        )
+
+        # ---------------------------------------------------------
+        # 4. Initialize projection weights
+        # ---------------------------------------------------------
 
         self._init_weights(std=init_std)
 
-    def _init_weights(self, std: float) -> None:
-        """Initializes Q, K, and V projection matrices from N(0, std^2)."""
-        nn.init.normal_(self.query_proj.weight, mean=0.0, std=std)
-        nn.init.normal_(self.key_proj.weight, mean=0.0, std=std)
-        nn.init.normal_(self.value_proj.weight, mean=0.0, std=std)
+    # =============================================================
+    # WEIGHT INITIALIZATION
+    # =============================================================
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _init_weights(self, std: float) -> None:
         """
-        Computes causal self-attention for a batch of input sequences.
+        Initialize Query, Key and Value projection weights.
+
+        Uses a normal distribution N(0, std^2).
+        """
+
+        nn.init.normal_(
+            self.query_proj.weight,
+            mean=0.0,
+            std=std,
+        )
+
+        nn.init.normal_(
+            self.key_proj.weight,
+            mean=0.0,
+            std=std,
+        )
+
+        nn.init.normal_(
+            self.value_proj.weight,
+            mean=0.0,
+            std=std,
+        )
+
+    # =============================================================
+    # FORWARD PASS
+    # =============================================================
+
+    def forward(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute causal scaled dot-product self-attention.
 
         Args:
-            x (torch.Tensor): Input tensor of shape (batch_size, seq_len, d_model).
+            x: Input tensor with shape
+               (batch_size, seq_len, d_model).
 
         Returns:
-            torch.Tensor: Contextualized head output of shape
-                          (batch_size, seq_len, head_dim).
+            Contextualized tensor with shape
+            (batch_size, seq_len, head_dim).
 
         Raises:
-            TypeError: If x is not a floating-point tensor.
-            ValueError: If x is not 3D, its feature dimension != d_model,
-                        or seq_len > context_size.
+            TypeError: If input is not a floating-point tensor.
+            ValueError: If input dimensions or sequence length are invalid.
         """
+
+        # ---------------------------------------------------------
+        # 1. Validate input tensor
+        # ---------------------------------------------------------
+
+        if not isinstance(x, torch.Tensor):
+            raise TypeError("Input must be a torch.Tensor.")
+
         if not torch.is_floating_point(x):
-            raise TypeError(f"Expected floating-point tensor, got {x.dtype}.")
-        if x.ndim != 3:
-            raise ValueError(
-                f"Expected 3D input (batch_size, seq_len, d_model), got {tuple(x.shape)}."
+            raise TypeError(
+                f"Expected floating-point tensor, got {x.dtype}."
             )
 
-        _, seq_len, emb_dim = x.shape
+        if x.ndim != 3:
+            raise ValueError(
+                "Expected input shape (batch_size, seq_len, d_model), "
+                f"got {tuple(x.shape)}."
+            )
+
+        batch_size, seq_len, emb_dim = x.shape
+
+        if batch_size <= 0 or seq_len <= 0:
+            raise ValueError(
+                "Batch size and sequence length must be positive."
+            )
 
         if emb_dim != self.d_model:
             raise ValueError(
-                f"Input dimension ({emb_dim}) does not match d_model ({self.d_model})."
+                f"Expected embedding dimension {self.d_model}, "
+                f"got {emb_dim}."
             )
+
         if seq_len > self.context_size:
             raise ValueError(
-                f"Sequence length ({seq_len}) exceeds context_size ({self.context_size})."
+                f"Sequence length ({seq_len}) exceeds "
+                f"context size ({self.context_size})."
             )
 
-        # Step 1: Project input x into Query, Key, and Value matrices
-        # Each has shape: (batch_size, seq_len, head_dim)
-        queries: torch.Tensor = self.query_proj(x)
-        keys: torch.Tensor = self.key_proj(x)
-        values: torch.Tensor = self.value_proj(x)
+        # ---------------------------------------------------------
+        # 2. Generate Query, Key and Value representations
+        # ---------------------------------------------------------
 
-        # Step 2: Compute raw similarity scores Q @ K^T and scale by 1 / sqrt(head_dim)
-        # keys.transpose(-2, -1) has shape: (batch_size, head_dim, seq_len)
-        # scores has shape: (batch_size, seq_len, seq_len)
-        scores: torch.Tensor = torch.matmul(queries, keys.transpose(-2, -1)) * self.scale
+        # Q: (B, S, HEAD_DIM)
+        queries = self.query_proj(x)
 
-        # Step 3: Apply causal mask so position i cannot attend to any position j > i
-        active_mask: torch.Tensor = self.causal_mask[:seq_len, :seq_len]
-        masked_scores: torch.Tensor = scores.masked_fill(~active_mask, float("-inf"))
+        # K: (B, S, HEAD_DIM)
+        keys = self.key_proj(x)
 
-        # Step 4: Normalize scores into attention probabilities summing to 1.0
-        # Shape: (batch_size, seq_len, seq_len)
-        attention_weights: torch.Tensor = F.softmax(masked_scores, dim=-1)
+        # V: (B, S, HEAD_DIM)
+        values = self.value_proj(x)
 
-        # Step 5: Compute weighted sum of Value vectors
-        # Output shape: (batch_size, seq_len, head_dim)
-        head_output: torch.Tensor = torch.matmul(attention_weights, values)
+        # ---------------------------------------------------------
+        # 3. Compute causal scaled dot-product attention
+        # ---------------------------------------------------------
+
+        # PyTorch internally performs:
+        #
+        # Attention(Q, K, V) =
+        #     Softmax((Q @ K.T) / sqrt(HEAD_DIM) + Mask) @ V
+        #
+        # is_causal=True prevents each position from attending
+        # to future positions.
+        #
+        # dropout_p=0.0 keeps dropout disabled in this attention head.
+        #
+        # Output: (B, S, HEAD_DIM)
+
+        head_output = F.scaled_dot_product_attention(
+            query=queries,
+            key=keys,
+            value=values,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=True,
+        )
+
         return head_output
+
+    # =============================================================
+    # MODEL INFORMATION
+    # =============================================================
 
     @property
     def num_parameters(self) -> int:
-        """Returns total learnable parameters in this single attention head."""
-        return sum(p.numel() for p in self.parameters())
+        """
+        Return the total number of learnable parameters.
+
+        Includes Query, Key and Value projection weights.
+        """
+
+        return sum(
+            parameter.numel()
+            for parameter in self.parameters()
+            if parameter.requires_grad
+        )
 
     def extra_repr(self) -> str:
+        """Return configuration information for module representation."""
+
         return (
-            f"d_model={self.d_model}, head_dim={self.head_dim}, "
-            f"context_size={self.context_size}"
+            f"d_model={self.d_model}, "
+            f"head_dim={self.head_dim}, "
+            f"context_size={self.context_size}, "
+            f"scale={self.scale:.4f}"
         )
