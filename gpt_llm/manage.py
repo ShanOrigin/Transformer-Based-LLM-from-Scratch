@@ -1,15 +1,30 @@
 
 import argparse
 import sys
+from pathlib import Path
 
-from gpt_llm.manage.download_dataset_commands import (
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+    
+from gpt_llm.commands.download_dataset_commands import (
     register_download_command,
 )
-from gpt_llm.manage.train_or_test_tokenizer_commands import (
+from gpt_llm.commands.train_or_test_tokenizer_commands import (
     register_tokenizer_commands,
 )
-from gpt_llm.manage.embedding_test_commands import (
+from gpt_llm.commands.embedding_test_commands import (
     register_embedding_test_command,
+)
+from gpt_llm.commands.pre_train_preparation_commands import (
+    register_pretrain_prepare_command,
+)
+
+from gpt_llm.commands.model_pretraining_commands import (
+    register_pretraining_commands,
+)
+from gpt_llm.commands.orchestration_commands import (
+    register_orchestration_command,
 )
 
 
@@ -33,7 +48,17 @@ def build_parser() -> argparse.ArgumentParser:
     register_tokenizer_commands(subparsers)
 
     # Command 3: Test embeddings
-    register_embedding_test_command(subparsers)
+    register_embedding_test_command(subparsers)    
+    
+    # Command 4: pre-train-prepare
+    register_pretrain_prepare_command(subparsers)
+
+    # Command 5 : model pretraining
+    register_pretraining_commands(subparsers)
+
+    # Command 6 : orchestration / interactive chat
+    register_orchestration_command(subparsers)
+
 
     return parser
 
@@ -187,48 +212,85 @@ if __name__ == "__main__":
 # python manage.py test-embeddings --text="Explain positional embeddings." --max-tokens=10 --vector-dimensions=8 --device=cuda
 
 
+# ============================================================
+# 4. PRE-TRAIN DATA PREPARATION
+# ============================================================
+
+# Prepare and cache the complete pre-training corpus with default parameters:
+# python manage.py pre-train-prepare
+
+# Specify a custom corpus file:
+# python manage.py pre-train-prepare --corpus="path/to/corpus.txt"
+
+# Use custom tokenizer vocabulary and merges files:
+# python manage.py pre-train-prepare --vocab="path/to/vocab.json" --merges="path/to/merges.json"
+
+# Save the tokenized corpus to a custom cache file:
+# python manage.py pre-train-prepare --cache-out="path/to/tokens.pt"
+
+# Process the corpus using 50 MB chunks:
+# python manage.py pre-train-prepare --chunk-mb=50
+
+# Use custom corpus, cache output, and chunk size:
+# python manage.py pre-train-prepare --corpus="path/to/corpus.txt" --cache-out="path/to/tokens.pt" --chunk-mb=50
 
 
 
+# ============================================================
+# 5. PRE-TRAIN
+# ============================================================
 
-
-
-
-# Test tokenizer (all parameters):
-# python manage.py test-tokenizer --prompt="any prompt" --vocab="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_vocab.json" --merges="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_merges.json" --vocab-size=8192
-
-# Prepare pre-training token cache (all parameters):
-# python manage.py pre-train-prepare --corpus="gpt_llm/tokenization/corpus/data_sets/fineweb_edu_200mb.txt" --vocab="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_vocab.json" --merges="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_merges.json" --cache-out="gpt_llm/gpt_model/pre_training/cache/fineweb_edu_tokens.pt" --chunk-mb=25.0
-
-# Pre-train (auto-resumes if resume checkpoint exists):
+# Run GPT pre-training with default settings (1 hour):
 # python manage.py pre-train
 
-# Pre-train fresh from Step 0 (ignores existing resume checkpoint):
+# Train for 30 minutes:
+# python manage.py pre-train --hours=0.5
+
+# Train for 2 hours:
+# python manage.py pre-train --hours=2
+
+# Train for 1.5 hours:
+# python manage.py pre-train --hours=1.5
+
+# Resume training automatically from the latest checkpoint:
+# python manage.py pre-train
+
+# Start a fresh training session:
 # python manage.py pre-train --fresh
 
-# Pre-train (all explicit parameters):
-# python manage.py pre-train --corpus="gpt_llm/tokenization/corpus/data_sets/fineweb_edu_200mb.txt" --vocab="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_vocab.json" --merges="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_merges.json" --cache="gpt_llm/gpt_model/pre_training/cache/fineweb_edu_tokens.pt" --best-out="gpt_llm/gpt_model/model/checkpoints/gpt_v2_pretrain_best.pt" --final-out="gpt_llm/gpt_model/model/checkpoints/gpt_v2_pretrain_final.pt" --resume-path="gpt_llm/gpt_model/model/checkpoints/gpt_v2_pretrain_resume.pt" --epochs=10 --steps-per-epoch=800 --batch-size=16 --context-size=256 --lr=0.0005
+# Train explicitly using CPU:
+# python manage.py pre-train --device=cpu
 
-# Prepare SFT chat token cache (default parameters):
-# python manage.py sft-prepare
+# Train explicitly using CUDA:
+# python manage.py pre-train --device=cuda
 
-# Prepare SFT chat token cache (all explicit parameters):
-# python manage.py sft-prepare --sft-data="gpt_llm/tokenization/corpus/data_sets/smoltalk_chat_15mb.jsonl" --vocab="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_vocab.json" --merges="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_merges.json" --cache-out="gpt_llm/gpt_model/pre_training/cache/smoltalk_sft_tokens.pt" --context-size=256
+# Train explicitly using Apple MPS:
+# python manage.py pre-train --device=mps
 
-# SFT train (auto-resumes if SFT resume checkpoint exists):
-# python manage.py sft-train
+# Customize batch size and context length:
+# python manage.py pre-train --batch-size=16 --context-size=256
 
-# SFT train fresh from Step 0 (ignores existing SFT resume checkpoint):
-# python manage.py sft-train --fresh
+# Customize learning rate and weight decay:
+# python manage.py pre-train --lr=0.0003 --weight-decay=0.01
 
-# SFT train (all explicit parameters):
-# python manage.py sft-train --base-checkpoint="gpt_llm/gpt_model/model/checkpoints/gpt_v2_pretrain_best.pt" --sft-data="gpt_llm/tokenization/corpus/data_sets/smoltalk_chat_15mb.jsonl" --vocab="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_vocab.json" --merges="gpt_llm/tokenization/tokenizer/artifacts/english_tokenizer_merges.json" --cache="gpt_llm/gpt_model/pre_training/cache/smoltalk_sft_tokens.pt" --best-out="gpt_llm/gpt_model/model/checkpoints/gpt_v2_chat_best.pt" --final-out="gpt_llm/gpt_model/model/checkpoints/gpt_v2_chat_final.pt" --resume-path="gpt_llm/gpt_model/model/checkpoints/gpt_v2_chat_resume.pt" --epochs=3 --batch-size=8 --context-size=256 --lr=0.00006
+# Customize evaluation frequency:
+# python manage.py pre-train --eval-interval=100 --eval-batches=10
 
-# Infinite chat loop (type 'exit' to quit):
-# python manage.py orch
+# Customize checkpoint frequency:
+# python manage.py pre-train --checkpoint-interval=50
 
-# Run for exactly 3 user turns:
-# python manage.py orch --turns=3
+# Specify custom dataset and cache paths:
+# python manage.py pre-train --corpus="path/to/corpus.txt" --cache="path/to/tokens.pt"
 
-# Run with all explicit parameters:
-# python manage.py orch --turns=3 --checkpoint="gpt_llm/gpt_model/model/checkpoints/gpt_v2_chat_best.pt" --max-tokens=80 --temperature=0.55 --top-k=30 --top-p=0.9 --repetition-penalty=1.22 --penalty-window=64
+# Specify custom checkpoint destinations:
+# python manage.py pre-train --best-out="checkpoints/best.pt" --final-out="checkpoints/final.pt" --resume-path="checkpoints/resume.pt"
+
+# Combine custom duration, batch size, and device:
+# python manage.py pre-train --hours=1.5 --batch-size=16 --device=cuda
+
+# Stop safely during training:
+# Press Ctrl+C
+#
+# Run the same command again to resume from the latest checkpoint.
+
+
