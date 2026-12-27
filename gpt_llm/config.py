@@ -52,3 +52,23 @@ FINAL_CHECKPOINT_FILE = CHECKPOINTS_DIR / "gpt_v2_pretrain_final.pt"
 
 SFT_BEST_CHECKPOINT_FILE = CHECKPOINTS_DIR / "gpt_v2_sft_chat_best.pt"
 SFT_FINAL_CHECKPOINT_FILE = CHECKPOINTS_DIR / "gpt_v2_sft_chat_final.pt"
+
+# =====================================================================
+# 6. PRE-TRAINING REPORTS & TRAINING HISTORY
+# =====================================================================
+
+PRETRAIN_REPORTS_DIR = (
+    PACKAGE_DIR / "reports" / "pre_training"
+)
+
+TRAINING_HISTORY_CSV = (
+    PRETRAIN_REPORTS_DIR / "training_history.csv"
+)
+
+TRAINING_LOSS_PLOT = (
+    PRETRAIN_REPORTS_DIR / "training_loss.png"
+)
+
+TRAINING_PERPLEXITY_PLOT = (
+    PRETRAIN_REPORTS_DIR / "training_perplexity.png"
+)
