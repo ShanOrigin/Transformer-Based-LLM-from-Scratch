@@ -93,10 +93,11 @@ def run_pretraining(
     device: Optional[str] = None,
 ) -> Path:
     """
-    Initialize GPTModel and execute time-based pre-training.
+    Initialize GPTModel and execute pre-training.
 
-    The trainer automatically resumes from the latest resume checkpoint
-    when resume=True.
+    Training normally completes after epochs * steps_per_epoch optimizer
+    steps. duration_hours is a hard maximum-time safety limit.
+    The trainer automatically resumes from the latest checkpoint.
 
     Args:
         corpus_file: Source corpus file.
@@ -107,9 +108,9 @@ def run_pretraining(
         final_checkpoint_out: Final model checkpoint destination.
         resume_checkpoint_out: Latest resumable training checkpoint.
         resume: Whether to restore a previous training session.
-        duration_hours: Cumulative training duration in hours.
-        epochs: Epoch count used for progress reporting.
-        steps_per_epoch: Steps per logical epoch.
+        duration_hours: Maximum cumulative active training time in hours.
+        epochs: Number of training epochs.
+        steps_per_epoch: Optimizer steps in each epoch.
         batch_size: Number of sequences per batch.
         context_size: Maximum sequence length.
         learning_rate: Peak learning rate.
@@ -182,7 +183,8 @@ def run_pretraining(
     print(f"{'Expansion Factor':<25}: {EXPANSION_FACTOR}")
     print(f"{'Model Parameters':<25}: {parameter_count:,}")
     print(f"{'Batch Size':<25}: {batch_size}")
-    print(f"{'Training Duration':<25}: {duration_hours:.2f} hours")
+    print(f"{'Maximum Training Time':<25}: {duration_hours:.2f} hours")
+    print(f"{'Training Step Target':<25}: {epochs * steps_per_epoch:,}")
     print(f"{'Learning Rate':<25}: {learning_rate:.8e}")
     print(f"{'Resume Enabled':<25}: {resume}")
     print(f"{'Requested Device':<25}: {device or 'Automatic'}")
