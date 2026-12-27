@@ -8,11 +8,6 @@ Commands:
 
 import argparse
 
-from gpt_llm.tokenization.corpus.download_datasets import (
-        download_fineweb_edu,
-        download_smoltalk_chat,
-)
-
 # ============================================================
 # DOWNLOAD DATASETS
 # ============================================================
@@ -28,6 +23,11 @@ def handle_download(args: argparse.Namespace) -> None:
     """
 
     target = args.dataset.lower()
+
+    from gpt_llm.tokenization.corpus.download_datasets import (
+        download_fineweb_edu,
+        download_smoltalk_chat,
+    )
 
 
     if target in ("all", "fineweb"):
