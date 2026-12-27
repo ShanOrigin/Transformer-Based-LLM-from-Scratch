@@ -373,13 +373,21 @@ def encode_and_cache_corpus(
 
 def load_cached_tokens(
     file_path: str | Path,
+    device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """
     Load and validate a cached one-dimensional token tensor.
 
+    Args:
+        file_path: Path to the cached .pt token tensor.
+        device: Target device for the loaded tensor (e.g., "cpu", "cuda", or None/"auto" to auto-detect).
+
     Returns:
-        A CPU torch.int32 tensor.
+        A torch.int32 tensor on the requested device.
     """
+
+    if device is None or device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     cache_path = Path(file_path)
 
@@ -390,7 +398,7 @@ def load_cached_tokens(
 
     loaded_tensor = torch.load(
         cache_path,
-        map_location="cpu",
+        map_location=device,
         weights_only=True,
     )
 
@@ -438,6 +446,9 @@ def split_train_val(
     Returns:
         Training and validation token tensors.
     """
+
+    if device is None or device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if token_stream.ndim != 1:
         raise ValueError(
@@ -489,7 +500,7 @@ def get_random_batch(
     token_stream: torch.Tensor,
     context_size: int = CONTEXT_SIZE,
     batch_size: int = BATCH_SIZE,
-    device: torch.device | str = "cpu",
+    device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Sample random next-token prediction batches.
@@ -501,6 +512,9 @@ def get_random_batch(
         x_batch: Input token IDs, shape (batch_size, context_size).
         y_batch: Target token IDs, shape (batch_size, context_size).
     """
+
+    if device is None or device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if token_stream.ndim != 1:
         raise ValueError("token_stream must be one-dimensional.")
@@ -543,11 +557,13 @@ def get_random_batch(
     x_batch = x_batch.to(
         device=device,
         dtype=torch.long,
+        non_blocking=True,
     )
 
     y_batch = y_batch.to(
         device=device,
         dtype=torch.long,
+        non_blocking=True,
     )
 
     return x_batch, y_batch
