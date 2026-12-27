@@ -8,6 +8,8 @@ Command:
 
 import argparse
 
+import torch
+
 from gpt_llm.embeddings.test_embeddings import test_embeddings
 
 
@@ -18,7 +20,7 @@ from gpt_llm.embeddings.test_embeddings import test_embeddings
 DEFAULT_TEXT = "Hello! Explain how a Transformer works."
 DEFAULT_MAX_TOKENS = 10
 DEFAULT_VECTOR_DIMENSIONS = 8
-DEFAULT_DEVICE = "cpu"
+DEFAULT_DEVICE = "auto"
 
 
 # ============================================================
@@ -29,12 +31,17 @@ def handle_embedding_test(args: argparse.Namespace) -> None:
     """
     Handle embedding testing using the supplied CLI arguments.
     """
+    device = (
+        ("cuda" if torch.cuda.is_available() else "cpu")
+        if args.device == "auto"
+        else args.device
+    )
 
     test_embeddings(
         text=args.text,
         max_tokens=args.max_tokens,
         vector_dimensions=args.vector_dimensions,
-        device=args.device,
+        device=device,
     )
 
 
@@ -78,9 +85,9 @@ def register_embedding_test_command(subparsers) -> None:
     embedding_parser.add_argument(
         "--device",
         type=str,
-        choices=["cpu", "cuda"],
+        choices=["auto", "cpu", "cuda"],
         default=DEFAULT_DEVICE,
-        help="Execution device (default: cuda).",
+        help="Execution device (default: auto, uses cuda if available else cpu).",
 
     )
 
