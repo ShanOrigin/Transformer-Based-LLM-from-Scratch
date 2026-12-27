@@ -2,6 +2,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 import torch
 
+CHECKPOINT_VERSION = 2
+
 
 def save_model_checkpoint(
     file_path: str | Path,
@@ -9,6 +11,7 @@ def save_model_checkpoint(
     state_dict: Dict[str, torch.Tensor],
     optimizer_state: Optional[Dict[str, Any]] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    checkpoint_version: int = CHECKPOINT_VERSION,
 ) -> Path:
     """
     Serializes the complete GPTModel state to disk in a single `.pt` artifact.
@@ -37,6 +40,7 @@ def save_model_checkpoint(
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     artifact: Dict[str, Any] = {
+        "checkpoint_version": checkpoint_version,
         "config": config,
         "state_dict": state_dict,
         "optimizer_state": optimizer_state,
