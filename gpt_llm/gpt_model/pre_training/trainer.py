@@ -17,8 +17,16 @@ from gpt_llm.config import (
     CORPUS_TOKENS_CACHED_PATH,
     MERGES_PATH,
     VOCAB_PATH,
+    TRAINING_HISTORY_CSV,
+    TRAINING_LOSS_PLOT,
+    TRAINING_PERPLEXITY_PLOT,
 )
 
+from gpt_llm.gpt_model.model.checkpoints import (
+    CHECKPOINT_VERSION,
+    load_model_checkpoint,
+    save_model_checkpoint,
+)
 from gpt_llm.gpt_model.pre_training.data_preparation import (
     encode_and_cache_corpus,
     get_random_batch,
@@ -46,6 +54,10 @@ from gpt_llm.parameters import (
 from gpt_llm.tokenization.tokenizer.byte_pair_regex_tokenizer import BPRT
 
 from gpt_llm.utils.progress_bar import Progress
+from gpt_llm.utils.training_history import (
+    save_training_history,
+    plot_training_history,
+)
 
 
 # =============================================================
@@ -56,7 +68,6 @@ RESUME_CHECKPOINT_FILE = (
     CHECKPOINTS_DIR / "gpt_v2_pretrain_resume.pt"
 )
 
-CHECKPOINT_VERSION = 2
 
 
 # =============================================================
@@ -98,6 +109,9 @@ def get_training_device(
         3. Apple MPS.
         4. CPU.
     """
+
+    if isinstance(device, str) and device.lower() == "auto":
+        device = None
 
     if device is not None:
         selected_device = torch.device(device)
@@ -190,6 +204,37 @@ def get_time_based_lr(
     )
 
     return min_lr + (max_lr - min_lr) * cosine_decay
+
+
+def get_step_based_lr(
+    current_step: int,
+    total_steps: int,
+    max_lr: float = LEARNING_RATE,
+    min_lr: float = MIN_LEARNING_RATE,
+    warmup_ratio: float = WARMUP_RATIO,
+) -> float:
+    """Calculate linear-warmup and cosine-decay learning rate by step."""
+
+    if total_steps <= 0:
+        raise ValueError("total_steps must be positive.")
+    if current_step < 0:
+        raise ValueError("current_step cannot be negative.")
+    if not 0 <= warmup_ratio < 1:
+        raise ValueError("warmup_ratio must be between 0 and 1.")
+    if max_lr <= 0 or min_lr < 0 or min_lr > max_lr:
+        raise ValueError("Invalid learning-rate values.")
+
+    warmup_steps = int(total_steps * warmup_ratio)
+
+    if warmup_steps > 0 and current_step < warmup_steps:
+        return max_lr * (current_step + 1) / warmup_steps
+
+    decay_steps = max(1, total_steps - warmup_steps)
+    decay_progress = (current_step - warmup_steps) / decay_steps
+    decay_progress = min(max(decay_progress, 0.0), 1.0)
+
+    cosine = 0.5 * (1.0 + math.cos(math.pi * decay_progress))
+    return min_lr + (max_lr - min_lr) * cosine
 
 
 # =============================================================
@@ -443,51 +488,24 @@ def _save_checkpoint_state(
     only after torch.save finishes successfully.
     """
 
-    checkpoint_path = Path(save_path)
-
-    checkpoint_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    checkpoint = {
-        "checkpoint_version": CHECKPOINT_VERSION,
-
-        "state_dict": model.state_dict(),
-
-        "optimizer_state": optimizer.state_dict(),
-
-        "metadata": {
-            "current_step": current_step,
-            "best_val_loss": best_val_loss,
-            "history": history,
-            "total_training_seconds": total_training_seconds,
-            "duration_hours": duration_hours,
-            "training_config": training_config,
-            "random_states": _capture_random_states(),
-        },
+    metadata = {
+        "current_step": current_step,
+        "best_val_loss": best_val_loss,
+        "history": history,
+        "total_training_seconds": total_training_seconds,
+        "duration_hours": duration_hours,
+        "training_config": training_config,
+        "random_states": _capture_random_states(),
     }
 
-    temporary_path = checkpoint_path.with_name(
-        checkpoint_path.name + ".tmp"
+    return save_model_checkpoint(
+        file_path=save_path,
+        config=model.get_config(),
+        state_dict=model.state_dict(),
+        optimizer_state=optimizer.state_dict(),
+        metadata=metadata,
+        checkpoint_version=CHECKPOINT_VERSION,
     )
-
-    try:
-        torch.save(
-            checkpoint,
-            temporary_path,
-        )
-
-        os.replace(
-            temporary_path,
-            checkpoint_path,
-        )
-
-    finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
-
-    return checkpoint_path
 
 
 # =============================================================
@@ -508,10 +526,9 @@ def _restore_checkpoint(
     state are then restored to the active training device.
     """
 
-    checkpoint = torch.load(
-        checkpoint_path,
-        map_location="cpu",
-        weights_only=False,
+    checkpoint = load_model_checkpoint(
+        file_path=checkpoint_path,
+        device="cpu",
     )
 
     if checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
@@ -519,22 +536,18 @@ def _restore_checkpoint(
             "Unsupported or incompatible training checkpoint version."
         )
 
-    model.load_state_dict(
-        checkpoint["state_dict"]
-    )
-
-    optimizer.load_state_dict(
-        checkpoint["optimizer_state"]
-    )
-
     metadata = checkpoint.get("metadata", {})
-
     saved_config = metadata.get("training_config", {})
 
-    # A changed training configuration can invalidate the optimizer
-    # and learning-rate schedule. Duration can be extended separately.
+    # Validate configuration before mutating model or optimizer state.
+    # Duration is excluded so the user can extend an existing run.
     for key, current_value in training_config.items():
-        saved_value = saved_config.get(key)
+        # Older checkpoints do not contain epoch/evaluation fields.
+        # Validate every field that was actually stored.
+        if key not in saved_config:
+            continue
+
+        saved_value = saved_config[key]
 
         if saved_value != current_value:
             raise RuntimeError(
@@ -543,11 +556,37 @@ def _restore_checkpoint(
                 f"Current: {current_value}."
             )
 
-    _restore_random_states(
-        metadata.get("random_states")
-    )
+    model.load_state_dict(checkpoint["state_dict"])
+    optimizer.load_state_dict(checkpoint["optimizer_state"])
+
+    # Ensure optimizer tensors use the active training device.
+    for state in optimizer.state.values():
+        for key, value in state.items():
+            if isinstance(value, torch.Tensor):
+                state[key] = value.to(device)
+
+    _restore_random_states(metadata.get("random_states"))
 
     return metadata
+
+
+def _export_training_reports(
+    history: Dict[str, List[float]],
+    steps_per_epoch: int,
+) -> None:
+    """Export persistent training metrics and generate report plots."""
+
+    save_training_history(
+        history=history,
+        output_path=TRAINING_HISTORY_CSV,
+        steps_per_epoch=steps_per_epoch,
+    )
+
+    plot_training_history(
+        csv_path=TRAINING_HISTORY_CSV,
+        loss_plot_path=TRAINING_LOSS_PLOT,
+        perplexity_plot_path=TRAINING_PERPLEXITY_PLOT,
+    )
 
 
 # =============================================================
@@ -597,7 +636,11 @@ def train_model(
     device: Optional[torch.device | str] = None,
 ) -> Dict[str, Any]:
     """
-    Train a GPT model for a specified cumulative duration.
+    Train until the configured optimizer-step target is reached,
+    or stop when the cumulative wall-clock training-time limit expires.
+
+    The epoch/step target is the normal completion condition.
+    duration_hours is a hard safety limit, not the planned training length.
 
     Features:
         - Automatic CUDA, MPS, or CPU selection.
@@ -631,6 +674,8 @@ def train_model(
 
     if epochs <= 0 or steps_per_epoch <= 0:
         raise ValueError("epochs and steps_per_epoch must be positive.")
+
+    total_steps = epochs * steps_per_epoch
 
     if batch_size <= 0 or context_size <= 0:
         raise ValueError("Batch size and context size must be positive.")
@@ -692,6 +737,10 @@ def train_model(
         "weight_decay": weight_decay,
         "max_grad_norm": max_grad_norm,
         "seed": seed,
+        "epochs": epochs,
+        "steps_per_epoch": steps_per_epoch,
+        "eval_interval": eval_interval,
+        "eval_batches": eval_batches,
     }
 
     # ---------------------------------------------------------
@@ -744,6 +793,8 @@ def train_model(
 
     history: Dict[str, List[float]] = {
         "step_train_loss": [],
+        "step_learning_rate": [],
+        "step_elapsed_seconds": [],
         "eval_train_loss": [],
         "eval_val_loss": [],
         "eval_perplexity": [],
@@ -795,7 +846,35 @@ def train_model(
         saved_history = metadata.get("history")
 
         if isinstance(saved_history, dict):
-            history = saved_history
+            history.update(saved_history)
+
+        # Keep older checkpoints compatible with the expanded history schema.
+        for key in (
+            "step_train_loss",
+            "step_learning_rate",
+            "step_elapsed_seconds",
+            "eval_train_loss",
+            "eval_val_loss",
+            "eval_perplexity",
+            "eval_steps",
+        ):
+            history.setdefault(key, [])
+
+        # Older checkpoints may not contain learning-rate/time arrays.
+        # Pad them so CSV rows remain aligned with their original steps.
+        missing_lr_values = (
+            len(history["step_train_loss"])
+            - len(history["step_learning_rate"])
+        )
+        if missing_lr_values > 0:
+            history["step_learning_rate"][:0] = [None] * missing_lr_values
+
+        missing_time_values = (
+            len(history["step_train_loss"])
+            - len(history["step_elapsed_seconds"])
+        )
+        if missing_time_values > 0:
+            history["step_elapsed_seconds"][:0] = [None] * missing_time_values
 
         if history["step_train_loss"]:
             last_step_loss = history["step_train_loss"][-1]
@@ -864,12 +943,20 @@ def train_model(
     # 8. Check whether the time target is already completed
     # ---------------------------------------------------------
 
-    if previous_elapsed_seconds >= total_training_seconds_target:
+    if current_step >= total_steps or previous_elapsed_seconds >= total_training_seconds_target:
 
-        print(
-            "\n[Training] Requested cumulative training duration "
-            "has already been reached."
+        completion_reason = (
+            "Configured step target was already reached"
+            if current_step >= total_steps
+            else "Maximum training-time limit was already reached"
         )
+
+        print(f"\n[Training] {completion_reason}.")
+
+        try:
+            _export_training_reports(history, steps_per_epoch)
+        except Exception as report_error:
+            print(f"[Training History] Report export failed: {report_error}")
 
         return {
             "history": history,
@@ -878,6 +965,7 @@ def train_model(
             "current_step": current_step,
             "session_seconds": 0.0,
             "total_training_seconds": previous_elapsed_seconds,
+            "completion_reason": completion_reason,
             "status": "completed",
         }
 
@@ -886,9 +974,9 @@ def train_model(
     # ---------------------------------------------------------
 
     progress = Progress(
-        total=int(total_training_seconds_target),
+        total=total_steps,
         description="GPT Model Pre-Training",
-        unit="seconds",
+        unit="steps",
         bar_width=35,
         refresh_interval=1.0,
     )
@@ -900,10 +988,10 @@ def train_model(
     progress.start_timestamp -= previous_elapsed_seconds
 
     progress.update_pretraining(
-        elapsed_seconds=previous_elapsed_seconds,
-        total_seconds=total_training_seconds_target,
+        elapsed_seconds=current_step,
+        total_seconds=total_steps,
         step=current_step,
-        epoch=(current_step // steps_per_epoch) + 1,
+        epoch=min((current_step // steps_per_epoch) + 1, epochs),
         total_epochs=epochs,
         step_loss=last_step_loss,
         eval_train_loss=latest_eval_train_loss,
@@ -963,6 +1051,7 @@ def train_model(
     session_seconds = 0.0
 
     status = "paused"
+    completion_reason = "Training paused by user"
 
     tokens_per_step = batch_size * context_size
 
@@ -985,17 +1074,25 @@ def train_model(
                 total_training_seconds_target - cumulative_seconds
             )
 
+            # The configured epoch/step target is the normal
+            # completion condition. The duration is only a hard cap.
+            if current_step >= total_steps:
+                status = "completed"
+                completion_reason = "Configured step target reached"
+                break
+
             if remaining_seconds <= 0:
                 status = "completed"
+                completion_reason = "Maximum training-time limit reached"
                 break
 
             # -------------------------------------------------
-            # 11.1 Calculate current learning rate
+            # 11.1 Calculate current learning rate by optimizer step
             # -------------------------------------------------
 
-            scheduled_lr = get_time_based_lr(
-                elapsed_seconds=cumulative_seconds,
-                total_seconds=total_training_seconds_target,
+            scheduled_lr = get_step_based_lr(
+                current_step=current_step,
+                total_steps=total_steps,
                 max_lr=learning_rate,
                 min_lr=min_learning_rate,
                 warmup_ratio=warmup_ratio,
@@ -1034,6 +1131,14 @@ def train_model(
 
             history["step_train_loss"].append(
                 last_step_loss
+            )
+            history["step_learning_rate"].append(
+                scheduled_lr
+            )
+            history["step_elapsed_seconds"].append(
+                previous_elapsed_seconds
+                + time.perf_counter()
+                - session_start_time
             )
 
             # -------------------------------------------------
@@ -1148,10 +1253,10 @@ def train_model(
                 ) + 1
 
                 progress.update_pretraining(
-                    elapsed_seconds=cumulative_seconds,
-                    total_seconds=total_training_seconds_target,
+                    elapsed_seconds=current_step,
+                    total_seconds=total_steps,
                     step=current_step,
-                    epoch=epoch,
+                    epoch=min(epoch, epochs),
                     total_epochs=epochs,
                     step_loss=last_step_loss,
                     eval_train_loss=latest_eval_train_loss,
@@ -1222,9 +1327,14 @@ def train_model(
                 previous_elapsed_seconds + session_seconds
             )
 
-            if cumulative_seconds >= total_training_seconds_target:
-
+            if current_step >= total_steps:
                 status = "completed"
+                completion_reason = "Configured step target reached"
+                break
+
+            if cumulative_seconds >= total_training_seconds_target:
+                status = "completed"
+                completion_reason = "Maximum training-time limit reached"
                 break
 
     except KeyboardInterrupt:
@@ -1263,6 +1373,11 @@ def train_model(
                 duration_hours=duration_hours,
                 training_config=training_config,
             )
+
+        try:
+            _export_training_reports(history, steps_per_epoch)
+        except Exception as report_error:
+            print(f"[Training History] Report export failed: {report_error}")
 
         progress.close()
 
@@ -1307,18 +1422,57 @@ def train_model(
             f"{resume_file}"
         )
 
+    # Export complete history on pause and normal completion.
+    try:
+        _export_training_reports(history, steps_per_epoch)
+        print(f"[Training History] CSV saved: {TRAINING_HISTORY_CSV}")
+        print(f"[Training History] Loss graph: {TRAINING_LOSS_PLOT}")
+        print(f"[Training History] Perplexity graph: {TRAINING_PERPLEXITY_PLOT}")
+    except Exception as report_error:
+        print(f"[Training History] Report export failed: {report_error}")
+
     # ---------------------------------------------------------
-    # 13. Finish progress display
+    # 13. Final progress update
     # ---------------------------------------------------------
+
+    # Refresh the dashboard with the last completed step and metrics.
+    final_display_steps = min(current_step, total_steps)
+
+    tokens_per_second = (
+        tokens_per_step
+        * current_step
+        / max(total_training_seconds, 1e-6)
+    )
+
+    final_epoch = (
+        (current_step - 1) // steps_per_epoch + 1
+        if current_step > 0
+        else 1
+    )
+
+    progress.update_pretraining(
+        elapsed_seconds=final_display_steps,
+        total_seconds=total_steps,
+        step=current_step,
+        epoch=min(final_epoch, epochs),
+        total_epochs=epochs,
+        step_loss=last_step_loss,
+        eval_train_loss=latest_eval_train_loss,
+        eval_val_loss=latest_eval_val_loss,
+        perplexity=latest_perplexity,
+        learning_rate=optimizer.param_groups[0]["lr"],
+        tokens_per_second=tokens_per_second,
+        device=str(target_device),
+        status=(
+            completion_reason
+            if status == "completed"
+            else "Paused - Checkpoint Saved"
+        ),
+    )
 
     if status == "completed":
-
-        progress.finish(
-            status="Training Duration Completed",
-        )
-
+        progress.finish(status=completion_reason)
     else:
-
         progress.close()
 
     # ---------------------------------------------------------
@@ -1330,11 +1484,16 @@ def train_model(
     print("=" * 72)
 
     print(f"{'Status':<28}: {status.upper()}")
+    print(f"{'Completion Reason':<28}: {completion_reason}")
     print(f"{'Completed Steps':<28}: {current_step:,}")
     print(f"{'Best Validation Loss':<28}: {best_val_loss:.6f}")
     print(
         f"{'Latest Batch Loss':<28}: "
         f"{last_step_loss if last_step_loss is not None else 'N/A'}"
+    )
+    print(
+        f"{'Latest Train Loss':<28}: "
+        f"{latest_eval_train_loss if latest_eval_train_loss is not None else 'N/A'}"
     )
     print(
         f"{'Latest Validation Loss':<28}: "
@@ -1372,5 +1531,6 @@ def train_model(
         "current_step": current_step,
         "session_seconds": session_seconds,
         "total_training_seconds": total_training_seconds,
+        "completion_reason": completion_reason,
         "status": status,
     }
