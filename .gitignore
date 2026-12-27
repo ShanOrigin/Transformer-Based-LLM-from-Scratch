@@ -16,7 +16,16 @@ venv/
 *.ckpt
 
 # Generated corpus (only if it is too large for GitHub)
-gpt_llm/tokenization/corpus/merged_corpus.txt
+gpt_llm/tokenization/corpus/data_sets/*
 
 # learning file for any module 
 learning_*.ipynb
+
+.tmp.driveupload
+
+oldmanage.py
+
+gpt_llm/gpt_model/model/checkpoints/
+gpt_llm/tokenization/tokenizer/artifacts
+gpt_llm/gpt_model/pre_training/cache
+gpt_llm/gpt_model/sft/cache
