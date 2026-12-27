@@ -103,8 +103,8 @@ MAX_GRAD_NORM = 1.0
 # 4. EVALUATION & CHECKPOINTING
 # =====================================================================
 
-EVAL_INTERVAL = 250
-# Evaluation frequency: runs validation after every 250 training steps.
+EVAL_INTERVAL = 150
+# Evaluation frequency: runs validation after every 150 training steps.
 
 EVAL_BATCHES = 20
 # Evaluation sample count: number of batches used to estimate validation loss.
@@ -158,3 +158,15 @@ TEMPERATURE = 0.7
 TOP_K = 40
 # Sampling restriction: considers only the 40 highest-probability
 # candidate tokens at each generation step.
+
+TOP_P = 0.9
+# Nucleus sampling: retains the smallest group of highest-probability
+# tokens whose cumulative probability reaches 90%.
+
+REPETITION_PENALTY = 1.1
+# Repetition control: penalizes tokens that have already appeared
+# in the recent generation history. A value of 1.0 disables the penalty.
+
+PENALTY_WINDOW = 64
+# Repetition history: number of most recent tokens considered when
+# applying the repetition penalty. A value of 0 uses the complete history.
